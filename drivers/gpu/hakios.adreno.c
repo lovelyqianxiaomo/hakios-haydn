@@ -106,6 +106,7 @@ extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 extern uint64_t kvtophys(vm_offset_t va);       /* pmap_paddr_t */
 
 static uint32_t last_step, skip_steps, pause_ms = 2200, fine, watch_seconds = 20;
+static int no_measure;         /* adreno_nomeasure=1: go on without the frequency counter */
 static uint32_t step;                   /* the one being performed */
 static uint32_t speed_bin;              /* which of the GPUs of this kind the fuses say this is (step 2) */
 static uint32_t newest_step;            /* the highest one asked for: the one that has not been seen to work */
@@ -813,14 +814,17 @@ measure_clocks(void)
 	announce("measure the GPU block's clocks with the SoC's frequency counter (debug registers at gcc 0x162000.., "
 	    "gpucc 0x3d910fc, 0x3d91100, 0x3d91568)");
 	hz = measure(GPUCC_DEBUG_CXO);
-	if (hz == MEASURE_FAILED) {
-		printf("adreno: %u: the counter did not finish: it cannot be used as it is set up here\n", step);
-		return false;
+	if (hz != MEASURE_FAILED) {
+		printf("adreno: %u: measured: cxo runs at %u Hz (the crystal: 19200000)\n", step, hz);
 	}
-	printf("adreno: %u: measured: cxo runs at %u Hz (the crystal: 19200000)\n", step, hz);
-	if (hz < 18600000 || hz > 19800000) {
-		printf("adreno: %u: the counter does not show the crystal's rate: nothing it says can be used\n", step);
-		return false;
+	if (hz == MEASURE_FAILED || hz < 18600000 || hz > 19800000) {
+		if (!no_measure) {
+			printf("adreno: %u: the counter does not show the crystal's rate: nothing it says can be used\n", step);
+			return false;
+		}
+		printf("adreno: %u: the counter is not usable on this SoC (adreno_nomeasure=1); the steps after this one\n"
+		    "adreno: %u: judge the clocks for themselves -- the GMU's memory answering is the proof\n", step, step);
+		return true;
 	}
 	for (unsigned i = 0; i < sizeof(clocks) / sizeof(clocks[0]); i++) {
 		hz = measure_quietly(clocks[i].select);
@@ -876,8 +880,13 @@ cx_ready(void)
 		printf("adreno: %u: the GPU block's register bus clock (ahb) measures %u Hz\n", step, ahb_hz);
 	}
 	if (ahb_hz == MEASURE_FAILED || ahb_hz < 1000000) {
-		printf("adreno: %u: without that clock a register of the GPU block would not answer: not touching it\n", step);
-		return false;
+		if (!no_measure) {
+			printf("adreno: %u: without that clock a register of the GPU block would not answer: not touching it\n",
+			    step);
+			return false;
+		}
+		printf("adreno: %u: the counter is unusable here (adreno_nomeasure=1); gpucc has answered every read,\n"
+		    "adreno: %u: so its register bus has its clock and the next steps may touch the GMU\n", step, step);
 	}
 	return true;
 }
@@ -2419,6 +2428,10 @@ step_core_power(void)
 #define CP_RB_RPTR              GPU_WORD(0x0806)
 #define CP_RB_WPTR              GPU_WORD(0x0807)
 #define CP_SQE_CNTL             GPU_WORD(0x0808)
+#define RBBM_SW_RESET_CMD       GPU_WORD(0x0043)        /* a6xx.xml; 1 holds the 3D core's own half (GX) in reset */
+#define RBBM_INT_CLEAR_CMD      GPU_WORD(0x0037)        /* the bits of rbbm_int_0_status written here are forgotten */
+#define GMU_PWR_COL_KEEPALIVE   GMU_WORD(0x50c3)        /* a6xx_gmu.xml; 1: the GMU keeps the core powered */
+#define GMU_AHB_FENCE_STATUS_CLR GMU_WORD(0x9314)       /* the bits of ahb_fence_status written here are forgotten */
 #define CP_HW_FAULT             GPU_WORD(0x0821)
 #define CP_INTERRUPT_STATUS     GPU_WORD(0x0823)
 #define CP_PROTECT_STATUS       GPU_WORD(0x0824)
@@ -3185,12 +3198,18 @@ hakios_adreno_quiesce(void)
 #define EVENT_INVALIDATE_DEPTH  0x18
 #define EVENT_INVALIDATE_COLOR  0x19
 
+static uint32_t gpu_recover = 1;        /* boot-arg gpu_recover=1: a core that has stopped answering is reset and given work again */
+static uint32_t gpu_recoveries;         /* ... and how many times that has been done in this run */
+#define GPU_RECOVERIES  8
 static bool gpu_kept;
 static uint32_t gpu_fence;              /* the number of the last submission */
+uint32_t gpu_ring_full;                 /* submissions refused because the ring had no room */
+static bool gpu_ring_reported;
 static uint32_t gpu_timed;              /* ... of the last whose times have been added up */
 static uint64_t gpu_ticks;              /* how long the core has worked on the submissions added up */
 static uint32_t gpu_timed_count;
 static uint32_t gpu_timed_by[7];        /* ... how many of them under 0.1, 0.25, 0.5, 1, 2, 4 ms, and longer */
+static uint32_t gpu_flush = 1;        /* boot-arg gpu_flush=0: a submission does not end with a cache flush */
 static uint32_t gpu_exact = 1;          /* boot-arg gpu_exact=0: the core does not wait to be idle before it notes the time */
 uint32_t gpu_log;                       /* boot-arg gpu_log=1: a line for every submission and the time the core spent on it */
 extern void hakios_tl(const char *format, ...) __printflike(1, 2);
@@ -3250,6 +3269,113 @@ bool
 hakios_gpu_ready(void)
 {
 	return gpu_kept;
+}
+
+/*
+ * boot-arg gpu_recover=1: the 3D core is put back where step 20 and step 21 left it, and everything
+ * it had been given is given up, so that the next submission is its own again. Without the boot-arg
+ * this returns false at once and touches nothing.
+ *
+ * Why it is worth doing: one submission the core never finishes otherwise costs the rest of the run.
+ * The wait gives up after the first such submission and, from then on, every wait is told at once
+ * that the core is not done -- so every later submission "succeeds" and writes nothing, which reads
+ * like a measurement of 2 frames a second and is not one. With this, a core that hangs costs one
+ * submission.
+ *
+ * What is done, and who says so (Linux, drivers/gpu/drm/msm/adreno/a6xx_gpu.c):
+ *   - the command processor is halted first, so nothing more of the ring is fetched (a6xx_recover:
+ *     "Halt SQE first", cp_sqe_cntl = 3; step 20 starts it with 1);
+ *   - the GMU is told to keep the core powered whatever it makes of what follows (a6xx_fault_detect_irq);
+ *   - what the core has under way on the bus is let finish and nothing new is taken (a6xx_recover
+ *     calls a6xx_bus_clear_pending_transactions before it pulls the reset line);
+ *   - the reset line of the core's own half (GX) is pulled and let go (a6xx_gpu_sw_reset: held 100 us).
+ *     Everything wedged is in that half. The CX half is not reset, so the SMMU keeps its tables and
+ *     the memory stays where it was mapped; nothing has to be made again.
+ */
+static bool gpu_restart(void);
+
+bool
+hakios_gpu_recover(void)
+{
+	uint32_t fence_status;
+
+	if (!gpu_kept || !gpu_recover) {
+		return false;
+	}
+	if (gpu_recoveries >= GPU_RECOVERIES) {
+		static uint32_t said;
+
+		if (said == 0) {                        /* (once: the waits that follow are not more news) */
+			said = 1;
+			printf("adreno: gpu: the 3D core has been recovered %u times in this run already: no more\n", gpu_recoveries);
+		}
+		return false;
+	}
+	{
+		static uint64_t last;
+		uint64_t now = mach_absolute_time(), gap;
+
+		nanoseconds_to_absolutetime(500ull * NSEC_PER_MSEC, &gap);
+		if (last != 0 && now - last < gap) {
+			return false;           /* (the waits that follow the first are not more attempts) */
+		}
+		last = now;
+	}
+	gpu_recoveries++;
+	step = 0;                               /* (the steps are over: no line of theirs waits for the loader any more) */
+
+	wr(gpu.base + CP_SQE_CNTL, 3);
+	wr(gmu.base + GMU_PWR_COL_KEEPALIVE, 1);
+	core_bus_halt(true);
+	wr(gpu.base + RBBM_SW_RESET_CMD, 1);
+	rd(gpu.base + RBBM_SW_RESET_CMD);       /* (Linux reads it back and waits, to be sure of the order) */
+	sleep_us(101);
+	wr(gpu.base + RBBM_SW_RESET_CMD, 0);
+	rd(gpu.base + RBBM_SW_RESET_CMD);
+	sleep_us(1);
+	/*
+	 * Whatever the GMU dropped of writes of ours while the core was wedged is forgotten, and its fence
+	 * is put back where it lets them through (a6xx_gmu_force_off). A fence gone to dropping writes
+	 * would swallow every register step 20 writes below, silently.
+	 */
+	fence_status = rd(gmu.base + GMU_AHB_FENCE_STATUS);
+	wr(gmu.base + GMU_AHB_FENCE_STATUS_CLR, 7);
+	wr(gmu.base + GMU_AO_AHB_FENCE_CTRL, 0);
+	/*
+	 * Where the ring stands is the core's word for it: a position left over from before would have it
+	 * fetch words it has run already, or words of a submission being given up. The two are made equal,
+	 * so there is nothing to fetch until something is submitted; step 20 writes the address and size
+	 * again itself.
+	 */
+	ring_at = ring_sent = rd(gpu.base + CP_RB_RPTR) % RING_WORDS;
+	wr(gpu.base + CP_RB_WPTR, ring_at);
+	gpu_ring_full = 0;
+	wr(gpu.base + RBBM_INT_CLEAR_CMD, rd(gpu.base + RBBM_INT_0_STATUS));
+	printf("adreno: gpu: the 3D core's half has been reset: status %#x, interrupts %#x, ring at %u, fence was %#x\n",
+	    rd(gpu.base + RBBM_STATUS), rd(gpu.base + RBBM_INT_0_STATUS), ring_at, fence_status);
+
+	/*
+	 * HAKIOS: the core stopped at CP_WAIT_FOR_IDLE (a draw that never retires), so the reset above
+	 * is a guess at what clears it: the pipeline is reset with the CP, which a6xx_recover relies on.
+	 * If the next submission makes no progress at all, gpuWait() reports it again, and the second
+	 * report is what says the guess was wrong.
+	 */
+	if (!step_core_start() || !step_core_commands()) {
+		/*
+		 * The core's own half is not enough: what is wedged is in the CX half (the CP is fed from
+		 * there). Power the whole block down and make it again from step 3, the way the boot did.
+		 */
+		if (gpu_restart()) {
+			printf("adreno: gpu: the block did not come back where it was reset: it was made again from the start\n");
+			wr(gmu.base + GMU_PWR_COL_KEEPALIVE, 0);
+			return true;
+		}
+		printf("adreno: gpu: THE 3D CORE DOES NOT TAKE COMMANDS AGAIN after the reset: it is given up for this run\n");
+		wr(gmu.base + GMU_PWR_COL_KEEPALIVE, 0);
+		return false;
+	}
+	wr(gmu.base + GMU_PWR_COL_KEEPALIVE, 0);
+	return true;
 }
 
 /* The answers to msm's GET_PARAM (Linux's adreno_get_param for this GPU; the numbers are msm_drm.h's). */
@@ -3395,6 +3521,16 @@ hakios_gpu_last(void)
 	return gpu_fence;
 }
 
+/* What the core itself says it has finished: the word it writes at the end of a submission. */
+uint32_t
+hakios_gpu_core(void)
+{
+	volatile uint32_t *word = (volatile uint32_t *)(core_scratch.memory + GPU_FENCE_AT);
+
+	to_memory((vm_offset_t)word, 4);
+	return *word;
+}
+
 /* The core is to write down what time it is: at one end of submission `fence`. */
 static void
 ring_time(uint32_t fence, uint32_t end)
@@ -3461,6 +3597,8 @@ hakios_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7])
  * Linux's a6xx_submit puts them in the ring. Returns the submission's number; 0: the ring is
  * full and the core is not reading it.
  */
+void hakios_gpu_report(const char *why);
+
 uint32_t
 hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count)
 {
@@ -3474,6 +3612,11 @@ hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t cou
 		sleep_us(100);
 	}
 	if (room < wanted) {
+		gpu_ring_full++;
+		if (!gpu_ring_reported) {
+			gpu_ring_reported = true;
+			hakios_gpu_report("the ring is full and the core is not reading it");
+		}
 		return 0;
 	}
 	gpu_times();
@@ -3494,15 +3637,36 @@ hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t cou
 	if (gpu_exact) {
 		ring_command(CP_WAIT_FOR_IDLE, 0);      /* the time is the pipeline's, not the command processor's, which is ahead of it */
 	}
-	ring_time(gpu_fence, 1);
 	ring_register(CP_SCRATCH_REG2, gpu_fence);
-	ring_command(CP_EVENT_WRITE, 4);
-	ring(EVENT_CACHE_FLUSH);
-	ring(CORE_SCRATCH_ADDRESS + GPU_FENCE_AT);
-	ring(0);
-	ring(gpu_fence);
+	if (gpu_flush) {
+		ring_command(CP_EVENT_WRITE, 4);
+		ring(EVENT_CACHE_FLUSH);
+		ring(CORE_SCRATCH_ADDRESS + GPU_FENCE_AT);
+		ring(0);
+		ring(gpu_fence);
+	} else {
+		ring_command(CP_MEM_WRITE, 3);          /* (no flush: the fence is written without waiting for the pipeline) */
+		ring(CORE_SCRATCH_ADDRESS + GPU_FENCE_AT);
+		ring(gpu_fence);
+		ring(0);
+	}
+	ring_time(gpu_fence, 1);                /* after the cache flush: what it costs is part of the submission */
 	ring_send();
 	return gpu_fence;
+}
+
+/* The sixteen ring words from where the core has stopped: the command it is on. */
+void
+hakios_gpu_ring_dump(const char * tag)
+{
+	uint32_t at = rd(gpu.base + CP_RB_RPTR) % RING_WORDS;
+	volatile uint32_t * words = (volatile uint32_t *) core_ring.memory;
+
+	printf("HakiosGPU: stuck: %s ring from %u (written up to %u):", tag, at, ring_at % RING_WORDS);
+	for (unsigned i = 0; i < 16; i++) {
+		printf(" %08x", words[(at + i) % RING_WORDS]);
+	}
+	printf("\n");
 }
 
 /* A submission does not come back: what the 3D core and its SMMU context say. */
@@ -3511,12 +3675,14 @@ hakios_gpu_report(const char *why)
 {
 	uint32_t context = smmu_context(&core_space);
 
-	printf("adreno: gpu: %s: submission %u is the last, the core has done %u; ring: read up to %u, written up to %u; status "
+	printf("HakiosGPU: stuck: %s: submission %u is the last, the core has done %u; ring: read up to %u, written up to %u; status "
 	    "%#x, interrupts %#x; command processor: fault %#x, interrupts %#x, protection %#x\n", why, gpu_fence,
 	    *(volatile uint32_t *)(core_scratch.memory + GPU_FENCE_AT), rd(gpu.base + CP_RB_RPTR), ring_at,
 	    rd(gpu.base + RBBM_STATUS), rd(gpu.base + RBBM_INT_0_STATUS), rd(gpu.base + CP_HW_FAULT),
 	    rd(gpu.base + CP_INTERRUPT_STATUS), rd(gpu.base + CP_PROTECT_STATUS));
-	printf("adreno: gpu:   in the first command buffer at %#llx, %u words to go; in the second at %#llx, %u to go\n",
+	hakios_gpu_ring_dump("  ");
+	hakios_gpu_ring_dump("(again, last)");
+	printf("HakiosGPU: stuck:   in the first command buffer at %#llx, %u words to go; in the second at %#llx, %u to go\n",
 	    (uint64_t)rd(gpu.base + CP_IB1_BASE + 4) << 32 | rd(gpu.base + CP_IB1_BASE), rd(gpu.base + CP_IB1_REM_SIZE),
 	    (uint64_t)rd(gpu.base + CP_IB2_BASE + 4) << 32 | rd(gpu.base + CP_IB2_BASE), rd(gpu.base + CP_IB2_REM_SIZE));
 	step = 0;
@@ -3533,6 +3699,31 @@ static bool(*const steps[])(void) = {
 	step_gmu_start, step_gmu_queues, step_core_power, step_core_space, step_zap_load, step_core_start, step_core_commands,
 	step_frame,
 };
+
+/*
+ * The whole block, made again: powered down as the end of a run does, then steps 3 to 20 in order.
+ * Used when the GX reset did not bring the core back -- a core wedged in the CP cannot be reset out
+ * of it from the GX side, and the CP is fed from CX.
+ */
+static bool
+gpu_restart(void)
+{
+	uint32_t saved = step;
+
+	printf("adreno: gpu: powering the block down and making it again\n");
+	gpu_block_stop();
+	for (uint32_t i = 3; i <= 20; i++) {
+		step = i;
+		if (!steps[i]()) {
+			printf("adreno: gpu: the block did not come back: step %u failed\n", i);
+			step = saved;
+			return false;
+		}
+	}
+	step = saved;
+	return true;
+}
+
 #define STEPS                   ((uint32_t)(sizeof(steps) / sizeof(steps[0])))
 
 /* ---- beside the steps: how warm the GPU is ------------------------------------------------------------------ */
@@ -3786,6 +3977,7 @@ hakios_adreno_init(void)
 	}
 	PE_parse_boot_argn("adreno_pause", &pause_ms, sizeof(pause_ms));
 	PE_parse_boot_argn("adreno_fine", &fine, sizeof(fine));
+	PE_parse_boot_argn("adreno_nomeasure", &no_measure, sizeof(no_measure));
 	if (last_step == 0) {
 		return;                                 /* (adreno=0: the GPU is left alone) */
 	}
@@ -3811,6 +4003,7 @@ hakios_adreno_init(void)
 		done = step;
 	}
 	PE_parse_boot_argn("adreno_keep", &keep, sizeof(keep));
+	PE_parse_boot_argn("gpu_recover", &gpu_recover, sizeof(gpu_recover));
 	if (keep) {
 		if (done >= 21 && core_runs) {
 			gpu_free[0].start = GPU_ADDRESSES_START;
@@ -3819,6 +4012,7 @@ hakios_adreno_init(void)
 			bzero((void *)core_scratch.memory, 4096);
 			to_memory(core_scratch.memory, 4096);
 			PE_parse_boot_argn("gpu_exact", &gpu_exact, sizeof(gpu_exact));
+			PE_parse_boot_argn("gpu_flush", &gpu_flush, sizeof(gpu_flush));
 			PE_parse_boot_argn("gpu_log", &gpu_log, sizeof(gpu_log));
 			gpu_kept = true;
 			quiet = true;

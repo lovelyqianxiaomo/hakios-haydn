@@ -315,6 +315,12 @@ static uint8_t block_buffer[BLOCK_BUFFER_SIZE] __attribute__((aligned(0x2000)));
 static uint8_t log_verify[sizeof(out_buf) + 8192] __attribute__((aligned(0x2000)));
 static const char *staged_data = out_buf;   /* what "upload" sends: normally the log in out_buf */
 static uint64_t staged_len;
+/* compose_logs put a returned kernel's log in the staged buffer, and nothing may recompose it
+ * away: an "oem log" that lands after the kernel has returned (run_active already 0, so the
+ * handler cannot tell a live kernel from a finished run any more) used to call compose_logs
+ * (NULL, 0) and wipe it before the host fetched it (30 November 2026, haydn: two 30-second
+ * runs whose 130-160 KB kernel logs never left the phone; a poll landed in the window). */
+static int staged_is_final;
 
 static void
 compose_logs(const char *klog, uint64_t klog_len)
@@ -337,6 +343,7 @@ compose_logs(const char *klog, uint64_t klog_len)
 		n += sizeof(end) - 1;
 	}
 	staged_len = n;
+	staged_is_final = klog != NULL;
 }
 
 static int hc_list_is_uefis(void);
@@ -575,16 +582,13 @@ static const struct platform platform_qemu_virt = {
 	.timeout_scale = 20,
 };
 
-static const struct platform platform_redwood = {
+static const struct platform platform_haydn = {
 	/* io_base must be non-zero: XNU treats a zero SoC base as "no SoC" and skips clock setup. */
-	.name = "redwood", .io_base = 0x00400000, .io_size = 0x3FC00000,
+	.name = "haydn", .io_base = 0x00400000, .io_size = 0x3FC00000,
 	.gic_dist = 0x17A00000, .gic_redist = 0x17A60000, .uart = 0, .log_other_cpu = 1,
 	.cores = 8, .core_shift = 8,
-	/*
-	 * Cores 0-3 are Cortex-A55s (1.8 GHz at most), 4-7 Cortex-A78s (2.4 GHz): a big one is about
-	 * 2.5 times as fast. The kernel uses the small ones only when the big ones are all busy
-	 * (XNU's machine_routines.c, ml_choose_slow_core_partners()).
-	 */
+
+     /* Cores 0-3 are Cortex-A55s (capacity 0x400), 4-6 Cortex-A78s (0x79a), 7 the Cortex-X1 (0x800). */
 	.small_cores = 0x0f,
 };
 
@@ -2235,7 +2239,7 @@ charger_start(void)
 	static const efi_guid qcom_charger_guid = QCOM_CHARGER_GUID;
 	efi_status ex_status, qcom_status, init_status = 0;
 
-	if (charger_enabled || PLAT != &platform_redwood) {
+	if (charger_enabled || PLAT != &platform_haydn) {
 		return;
 	}
 	ex_status = BS->locate_protocol(&charger_ex_guid, NULL, (void **)&CHARGER_EX);
@@ -2503,7 +2507,7 @@ wdt_arm(void)
 {
 	uint64_t ctl = 0, since = 0;
 
-	if (PLAT != &platform_redwood) {
+	if (PLAT != &platform_haydn) {
 		return; /* SMC is not routed anywhere useful on QEMU virt */
 	}
 	uint64_t st = smc_call(VIRT_WDT_STATUS, 0, 0, &ctl, &since);
@@ -3975,6 +3979,7 @@ fb_command(char *cmd)
 			set_result("running", cp, 0);
 			fb_reply("OKAY", "");
 			log_len = 0;
+			staged_is_final = 0;    /* a fresh run composes its own log when it is over */
 			print("== XNULOADER run (usb) ==\n");
 			if (!run_kernel(have_cp, cp)) {
 				set_result("not-started", 0, 0);
@@ -3991,7 +3996,7 @@ fb_command(char *cmd)
 		} else if (starts_with(cmd, "oem log")) {
 			if (busy && running_live != NULL) {
 				compose_live_log(running_live, running_slide);
-			} else {
+			} else if (!staged_is_final) {
 				compose_logs(NULL, 0);
 			}
 			fb_reply("OKAY", "");
@@ -4343,8 +4348,8 @@ efi_main(efi_handle image, efi_system_table *st)
 		SCREEN.width = GOP->mode->info->width;
 		SCREEN.height = GOP->mode->info->height;
 		SCREEN.stride = GOP->mode->info->pixels_per_scanline * 4;
-		if (SCREEN.base == 0xE1000000ULL) {
-			PLAT = &platform_redwood;
+		if (SCREEN.base == 0xDFC00000ULL) {
+			PLAT = &platform_haydn;
 		} else {
 			ramfb_phone_screen();
 		}

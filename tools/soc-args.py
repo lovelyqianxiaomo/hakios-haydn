@@ -152,13 +152,26 @@ def main():
         if 'phandle' in props:
             by_phandle[u32(props['phandle'])] = (path, props)
 
-    def reserved(leaf, arg):
+    def reserved(leaf, arg, compatible=None, loader=None):
+        """A reservation by the name the reference tree gives it, and two ways out when the phone's own tree
+        names it otherwise: by its compatible (qcom,cmd-db), or through the loader node that uses it, whose
+        memory-region points at the reservation (the vendor tree names that one by its address)."""
         path, _ = find_named(nodes, leaf)
-        address(arg, reg_address(nodes, path))
+        value = reg_address(nodes, path) if path else None
+        if value is None and compatible:
+            path, _ = find(nodes, compatible)
+            value = reg_address(nodes, path) if path else None
+        if value is None and loader:
+            path, props = find_named(nodes, loader)
+            if props and 'memory-region' in props:
+                target = by_phandle.get(u32(props['memory-region']))
+                if target:
+                    value = reg_address(nodes, target[0])
+        address(arg, value)
 
-    reserved('cmd_db', 'soc_cmd_db')
-    reserved('mpss', 'soc_mpss_mem')
-    reserved('ipa_gsi', 'modem_ipa_fw_at')              # where the IPA's firmware is loaded (the ipa_gsi reservation)
+    reserved('cmd_db', 'soc_cmd_db', compatible='qcom,cmd-db')
+    reserved('mpss', 'soc_mpss_mem', loader='qcom,mss')
+    reserved('ipa_gsi', 'modem_ipa_fw_at', loader='qcom,ipa_fws')   # where the IPA's firmware is loaded (the ipa_gsi reservation)
     _, smem = find(nodes, 'qcom,smem')
     if smem and 'memory-region' in smem:
         target = by_phandle.get(u32(smem['memory-region']))
